@@ -237,6 +237,20 @@ def scan_provider(provider: Provider, cache: dict | None = None) -> dict[str, Sk
             continue
         if not entry.is_dir() and not entry.is_symlink():
             continue
+        # Claude's synced directory holds managed skill buckets, not a skill.
+        # Keep genuine skills named synced and ordinary malformed folders visible.
+        if (provider.identifier == "claude" and entry.name == "synced"
+                and entry.is_dir() and not (entry / "SKILL.md").is_file()):
+            try:
+                managed_bucket = any(
+                    marker.is_file()
+                    and (entry / marker.name.removeprefix(".bucket-")).is_dir()
+                    for marker in entry.glob(".bucket-*")
+                )
+            except OSError:
+                managed_bucket = False
+            if managed_bucket:
+                continue
         source = inspect_source(provider, entry, cache)
         if source.digest is not None or source.error is not None:
             result[entry.name] = source

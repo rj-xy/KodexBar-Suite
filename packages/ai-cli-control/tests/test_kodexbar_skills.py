@@ -216,6 +216,26 @@ class KodexBarSkillsTests(unittest.TestCase):
         self.assertFalse(item["portable"])
         self.assertFalse(item["syncable"])
 
+    def test_claude_managed_synced_directory_is_not_a_skill(self) -> None:
+        for provider in (".claude", ".codex"):
+            synced = self.home / provider / "skills/synced"
+            write_skill(synced / "bucket-id/managed", "managed")
+            (synced / ".bucket-bucket-id").touch()
+        inventory = skills.build_inventory(self.home, "claude")
+        self.assertEqual(inventory["skills"], [])
+        # The layout only means something for Claude.
+        self.assertIn("synced", [item["name"] for item in skills.build_inventory(self.home, "codex")["skills"]])
+
+    def test_ordinary_synced_directories_stay_visible(self) -> None:
+        synced = self.home / ".claude/skills/synced"
+        synced.mkdir(parents=True)
+        # A marker without its bucket directory does not count as managed.
+        (synced / ".bucket-orphan").touch()
+        self.assertIsNotNone(self.inventory_skill("synced")["sources"][0]["error"])
+        (synced / "orphan").mkdir()
+        write_skill(synced, "synced")
+        self.assertIsNotNone(self.inventory_skill("synced")["canonical"])
+
     def test_oversized_skill_is_bounded_and_reported_as_conflict(self) -> None:
         skill = self.home / ".codex/skills/large"
         write_skill(skill, "large")
