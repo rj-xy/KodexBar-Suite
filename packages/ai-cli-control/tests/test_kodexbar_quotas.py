@@ -2781,6 +2781,67 @@ class QuotasEngineTests(unittest.TestCase):
         dumped = json.dumps(entry)
         self.assertNotIn(TEST_CODEX_TOKEN, dumped)
 
+    def _fetch_codex_from_app_server(self, response: dict) -> dict:
+        """Run fetch_codex without auth.json against a stand-in `codex app-server`."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".codex").mkdir()
+            server = home / "server.py"
+            server.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    if json.loads(line).get('id') == 2:\n"
+                f"        print({json.dumps(response)!r}, flush=True)\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ), patch.object(
+                quotas, "command_on_path", return_value=True
+            ), patch.object(quotas, "resolved_command", return_value=[os.sys.executable, str(server)]):
+                os.environ.pop("CODEX_HOME", None)
+                return quotas.fetch_codex(home)
+
+    def test_codex_keyring_sign_in_reads_limits_from_app_server(self) -> None:
+        weekly = {"usedPercent": 19, "windowDurationMins": 10080, "resetsAt": 1799106192}
+        limits = {
+            "limitId": "codex",
+            "primary": weekly,
+            "secondary": None,
+            "credits": {"hasCredits": False, "unlimited": False, "balance": "0"},
+            "planType": "prolite",
+        }
+        spark = {"limitId": "codex_spark", "limitName": "Spark", "primary": {**weekly, "usedPercent": 5}}
+        entry = self._fetch_codex_from_app_server({
+            "id": 2,
+            "result": {
+                "rateLimits": limits,
+                "rateLimitsByLimitId": {"codex": limits, "codex_spark": spark},
+                "rateLimitResetCredits": {"availableCount": 1, "credits": [{"expiresAt": 1799106192}]},
+            },
+        })
+        usage = entry["usage"]
+        self.assertIsNone(usage["primary"])
+        self.assertEqual(usage["secondary"]["usedPercent"], 19)
+        self.assertEqual(usage["secondary"]["windowMinutes"], 10080)
+        self.assertEqual(usage["identity"]["loginMethod"], "prolite")
+        self.assertEqual([item["title"] for item in usage["extraRateWindows"]], ["Spark"])
+        self.assertEqual(usage["codexResetCredits"]["availableCount"], 1)
+        self.assertEqual(len(usage["codexResetCredits"]["credits"]), 1)
+
+    def test_codex_app_server_signed_out_asks_to_sign_in(self) -> None:
+        entry = self._fetch_codex_from_app_server({
+            "id": 2,
+            "error": {"code": -32600, "message": "codex account authentication required to read rate limits"},
+        })
+        self.assertEqual(entry["error"]["category"], "authentication")
+        self.assertEqual(entry["error"]["message"], quotas.CODEX_AUTH_RELOGIN)
+
+    def test_codex_app_server_failure_is_retryable_without_detail(self) -> None:
+        with self.assertRaises(quotas.FetchFallback) as raised:
+            self._fetch_codex_from_app_server({"id": 2, "error": {"message": "backend detail"}})
+        self.assertEqual(raised.exception.category, "network")
+        self.assertTrue(raised.exception.retryable)
+        self.assertNotIn("backend detail", str(raised.exception))
+
     def test_codex_credits_and_reset_credits_gates(self) -> None:
         base = sample_codex_usage_payload()
         # balance > 0 (number)

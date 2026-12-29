@@ -2797,14 +2797,161 @@ def map_codex_usage(payload: Any, updated_at: str | None = None) -> dict[str, An
         raise FetchFallback(CODEX_INVALID_RESPONSE, "invalid_response", True)
 
 
+def _codex_app_server_window(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        "usedPercent": value.get("usedPercent"),
+        "resetsAt": value.get("resetsAt"),
+        "windowMinutes": value.get("windowDurationMins"),
+    }
+
+
+def codex_app_server_payload(result: Any) -> dict[str, Any]:
+    """Reshape an account/rateLimits/read result into the wham/usage layout."""
+    limits = result.get("rateLimits") if isinstance(result, dict) else None
+    if not isinstance(limits, dict):
+        raise FetchFallback(CODEX_INVALID_RESPONSE, "invalid_response", True)
+    by_id = result.get("rateLimitsByLimitId")
+    additional = [
+        {
+            "limit_id": limit_id,
+            "limit_name": item.get("limitName"),
+            "rate_limit": {"primary_window": _codex_app_server_window(item.get("primary"))},
+        }
+        for limit_id, item in (by_id.items() if isinstance(by_id, dict) else ())
+        if isinstance(item, dict) and limit_id != (limits.get("limitId") or "codex")
+    ]
+    payload: dict[str, Any] = {
+        "plan_type": limits.get("planType"),
+        "rate_limit": {
+            "primary_window": _codex_app_server_window(limits.get("primary")),
+            "secondary_window": _codex_app_server_window(limits.get("secondary")),
+        },
+        "additional_rate_limits": additional,
+        "credits": limits.get("credits"),
+    }
+    resets = result.get("rateLimitResetCredits")
+    if isinstance(resets, dict):
+        items = resets.get("credits")
+        expiries = [
+            _codex_finite_number(item.get("expiresAt"))
+            for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict)
+        ]
+        payload["rate_limit_reset_credits"] = {
+            "available_count": resets.get("availableCount"),
+            "credits": [
+                {"expires_at": unix_seconds_to_iso(expiry)}
+                for expiry in expiries
+                if expiry is not None and CODEX_TS_MIN <= expiry <= CODEX_TS_MAX
+            ],
+        }
+    return payload
+
+
+def read_codex_app_server_limits(codex_home: Path) -> Any:
+    """Ask the Codex CLI for its rate limits, so the sign-in never leaves Codex.
+
+    Speaks newline-delimited JSON-RPC to `codex app-server`. stdin stays open until
+    the answer arrives because the server stops on EOF.
+    """
+    requests = (
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "kodexbar-quotas", "version": "1"}},
+        },
+        {"method": "initialized"},
+        {"id": 2, "method": "account/rateLimits/read"},
+    )
+    try:
+        process = subprocess.Popen(
+            resolved_command(["codex", "app-server"]),
+            env={**os.environ, "CODEX_HOME": str(codex_home)},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=tempfile.gettempdir(),
+        )
+    except OSError:
+        raise FetchFallback(CODEX_AUTH_NOT_FOUND, "authentication")
+
+    timed_out = threading.Event()
+
+    def stop() -> None:
+        timed_out.set()
+        process.kill()
+
+    timer = threading.Timer(CODEX_TIMEOUT_SECONDS, stop)
+    timer.daemon = True
+    timer.start()
+    response = None
+    try:
+        process.stdin.write("".join(json.dumps(item) + "\n" for item in requests).encode("utf-8"))
+        process.stdin.flush()
+        for line in process.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("id") == 2:
+                response = message
+                break
+    except OSError:
+        pass
+    finally:
+        timer.cancel()
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+
+    if response is None:
+        if timed_out.is_set():
+            raise FetchFallback(CODEX_TIMEOUT, "timeout", True)
+        raise FetchFallback(CODEX_INVALID_RESPONSE, "invalid_response", True)
+    error = response.get("error")
+    if error is not None:
+        # The error text can quote backend responses, so classify it and never show it.
+        detail = str(error.get("message") if isinstance(error, dict) else "").lower()
+        if any(word in detail for word in ("authentication", "unauthorized", "401", "log in", "sign in")):
+            raise FetchFallback(CODEX_AUTH_EXPIRED, "authentication")
+        raise FetchFallback(CODEX_NETWORK, "network", True)
+    return response.get("result")
+
+
+def fetch_codex_app_server(codex_home: Path) -> dict[str, Any]:
+    return map_codex_usage(codex_app_server_payload(read_codex_app_server_limits(codex_home)))
+
+
 def fetch_codex(
     home: Path | None = None,
     *,
     auth_file: Path | None = None,
     settings_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Native Codex OAuth usage. Auth errors return provider entries (no refresh)."""
+    """Native Codex OAuth usage. Auth errors return provider entries (no refresh).
+
+    Without an auth.json, Codex may keep its sign-in in the system keyring
+    (cli_auth_credentials_store), so the default account asks the Codex CLI instead.
+    """
     try:
+        default_auth = codex_auth_path(home)
+        # No Codex folder means nobody has signed in, so there is nothing to ask the CLI.
+        if (
+            auth_file is None
+            and default_auth.parent.is_dir()
+            and not default_auth.exists()
+            and command_on_path("codex")
+        ):
+            return fetch_codex_app_server(default_auth.parent)
         token, account_id = codex_access_credentials(home, auth_file=auth_file)
     except FetchFallback as error:
         if error.category == "authentication":

@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Codex quotas load when Codex keeps its sign-in in the system keyring (`cli_auth_credentials_store = "keyring"`). Without an `auth.json`, the engine asks `codex app-server` for the limits and never handles the token.
+
 ## 0.12.20, 2026-12-23
 
 ### Added
